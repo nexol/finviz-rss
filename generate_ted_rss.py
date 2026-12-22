@@ -672,6 +672,7 @@ def generate_ted_index_html(
 
     <div class="extra">
       <a class="btn" href="ted.opml" download="ted.opml">TED OPML 다운로드</a>
+      <a class="btn" href="epub.html" style="background:#0284c7;">연도별 EPUB 다운로드 (1,819편)</a>
       <span>공식 한글 대본 {official_cnt}편 · 자동 한글 번역 {translated_cnt}편</span>
     </div>
 

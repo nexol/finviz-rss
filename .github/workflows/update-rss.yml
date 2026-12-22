@@ -60,6 +60,16 @@ jobs:
             --cache-file cache/ted_talks.json \
             --site-url "${{ steps.pages.outputs.base_url }}"
 
+      - name: Include yearly TED Korean EPUB downloads
+        run: |
+          if [ -d static_epubs ]; then
+            mkdir -p dist/epubs
+            cp static_epubs/*.epub dist/epubs/
+          fi
+          if [ -f epub.html ]; then
+            cp epub.html dist/epub.html
+          fi
+
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v3
         with:
