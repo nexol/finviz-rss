@@ -260,15 +260,35 @@ def fetch_finviz_items(client: httpx.Client, limit_per_section: int | None = Non
     return items
 
 
-def unwrap_trafilatura_html(raw_html: str) -> str:
+def sanitize_html_fragment(raw_html: str, base_url: str = "") -> str:
     soup = BeautifulSoup(raw_html, "lxml")
-    body = soup.body
-    if not body:
-        return raw_html.strip()
-    # Remove any stray script/style/iframe tags for clean RSS rendering
-    for tag in body.select("script, style, noscript"):
+    body = soup.body if soup.body else soup
+    for tag in body.select("script, style, noscript, iframe, form, button, input"):
         tag.decompose()
+    for tag in body.find_all(True):
+        # Strip style/class/id/event/data attributes to reduce size and avoid W3C warnings
+        for attr in list(tag.attrs):
+            if attr in ("style", "class", "id", "srcset", "sizes", "loading", "decoding") or attr.startswith(("on", "data-")):
+                del tag.attrs[attr]
+        if tag.name == "a":
+            href = (tag.get("href") or "").strip()
+            if not href or href.lower().startswith(("javascript:", "mailto:", "#")):
+                tag.unwrap()
+                continue
+            if base_url:
+                tag["href"] = urljoin(base_url, href)
+        elif tag.name == "img":
+            src = (tag.get("src") or "").strip()
+            if not src or src.lower().startswith("data:"):
+                tag.decompose()
+                continue
+            if base_url:
+                tag["src"] = urljoin(base_url, src)
     return body.decode_contents().strip()
+
+
+def unwrap_trafilatura_html(raw_html: str, base_url: str = "") -> str:
+    return sanitize_html_fragment(raw_html, base_url=base_url)
 
 
 def extract_json_ld_info(soup: BeautifulSoup) -> tuple[str, str, str]:
@@ -451,7 +471,7 @@ def fetch_and_extract_article(url: str) -> ExtractedArticle:
             favor_recall=True,
         )
         if traf_html:
-            extracted_html = unwrap_trafilatura_html(traf_html)
+            extracted_html = unwrap_trafilatura_html(traf_html, base_url=final_url)
         meta = trafilatura.extract_metadata(page_html, default_url=final_url)
         if meta:
             if not author and meta.author:
@@ -533,15 +553,16 @@ def build_item_html(item: NewsItem, article: ExtractedArticle) -> str:
     meta_bits = [f"<strong>{html.escape(item.source)}</strong>", html.escape(item.section)]
     if article.author:
         meta_bits.append(f"By {html.escape(article.author)}")
-    parts.append(f'<p style="color:#555;font-size:0.9em;">{" · ".join(meta_bits)}</p>')
+    parts.append(f'<p>{" · ".join(meta_bits)}</p>')
 
     if article.full_text and article.content_html:
-        if article.image_url and "<img" not in article.content_html.lower():
+        cleaned_body = sanitize_html_fragment(article.content_html, base_url=article.final_url or item.url)
+        if article.image_url and "<img" not in cleaned_body.lower():
             parts.append(
                 f'<p><img src="{html.escape(article.image_url, quote=True)}" '
                 f'alt="{html.escape(item.title, quote=True)}" /></p>'
             )
-        parts.append(article.content_html)
+        parts.append(cleaned_body)
     else:
         if article.image_url:
             parts.append(
@@ -559,6 +580,19 @@ def build_item_html(item: NewsItem, article: ExtractedArticle) -> str:
         f'<hr /><p><a href="{html.escape(item.url, quote=True)}">원문 보기 ({html.escape(item.source)})</a></p>'
     )
     return "\n".join(parts)
+
+
+def build_item_summary(item: NewsItem, article: ExtractedArticle, max_chars: int = 280) -> str:
+    if article.summary_text:
+        text = article.summary_text.strip()
+    elif article.full_text and article.content_html:
+        text = BeautifulSoup(article.content_html, "lxml").get_text(" ", strip=True)
+    else:
+        text = f"{item.source} ({item.section}) — {item.title}"
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_chars:
+        text = text[: max_chars - 1].rstrip() + "…"
+    return clean_xml_text(text)
 
 
 def resolve_item_pubdate(item: NewsItem, article: ExtractedArticle) -> datetime:
@@ -601,6 +635,7 @@ def generate_rss_xml(
     for item, article, pub_dt in entries:
         content_html = build_item_html(item, article)
         cdata = escape_cdata(content_html)
+        summary_text = build_item_summary(item, article)
         pub_rfc = email.utils.format_datetime(pub_dt.astimezone(timezone.utc))
         title_text = clean_xml_text(f"[{item.source}] {item.title}")
         author_text = clean_xml_text(article.author or item.source)
@@ -615,7 +650,7 @@ def generate_rss_xml(
                 f"      <category>{html.escape(clean_xml_text(item.section))}</category>",
                 f"      <category>{html.escape(clean_xml_text(item.source))}</category>",
                 f"      <dc:creator>{html.escape(author_text)}</dc:creator>",
-                f"      <description><![CDATA[{cdata}]]></description>",
+                f"      <description>{html.escape(summary_text)}</description>",
                 f"      <content:encoded><![CDATA[{cdata}]]></content:encoded>",
                 "    </item>",
             ]
@@ -623,6 +658,76 @@ def generate_rss_xml(
 
     lines.extend(["  </channel>", "</rss>", ""])
     return "\n".join(lines)
+
+
+def generate_atom_xml(
+    feed_title: str,
+    feed_subtitle: str,
+    self_url: str,
+    entries: list[tuple[NewsItem, ExtractedArticle, datetime]],
+) -> str:
+    now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    feed_id = self_url or f"{FINVIZ_NEWS_URL}#atom"
+    lines = [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<feed xmlns="http://www.w3.org/2005/Atom">',
+        f"  <id>{html.escape(feed_id)}</id>",
+        f"  <title>{html.escape(clean_xml_text(feed_title))}</title>",
+        f"  <subtitle>{html.escape(clean_xml_text(feed_subtitle))}</subtitle>",
+        f"  <updated>{now_iso}</updated>",
+        f'  <link href="{html.escape(FINVIZ_NEWS_URL, quote=True)}" rel="alternate" type="text/html" />',
+    ]
+    if self_url:
+        lines.append(
+            f'  <link href="{html.escape(self_url, quote=True)}" rel="self" type="application/atom+xml" />'
+        )
+
+    for item, article, pub_dt in entries:
+        content_html = build_item_html(item, article)
+        summary_text = build_item_summary(item, article)
+        updated_iso = pub_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        title_text = clean_xml_text(f"[{item.source}] {item.title}")
+        author_text = clean_xml_text(article.author or item.source)
+
+        lines.extend(
+            [
+                "  <entry>",
+                f"    <id>{html.escape(item.canonical_url)}</id>",
+                f"    <title>{html.escape(title_text)}</title>",
+                f'    <link href="{html.escape(item.url, quote=True)}" rel="alternate" type="text/html" />',
+                f"    <updated>{updated_iso}</updated>",
+                f"    <published>{updated_iso}</published>",
+                f"    <author><name>{html.escape(author_text)}</name></author>",
+                f'    <category term="{html.escape(clean_xml_text(item.section), quote=True)}" />',
+                f'    <category term="{html.escape(clean_xml_text(item.source), quote=True)}" />',
+                f"    <summary>{html.escape(summary_text)}</summary>",
+                f'    <content type="html"><![CDATA[{escape_cdata(content_html)}]]></content>',
+                "  </entry>",
+            ]
+        )
+
+    lines.extend(["</feed>", ""])
+    return "\n".join(lines)
+
+
+def generate_opml(site_url: str) -> str:
+    base = site_url.rstrip("/") if site_url else "https://nexol.github.io/finviz-rss"
+    now_rfc = email.utils.format_datetime(datetime.now(timezone.utc))
+    return f"""<?xml version="1.0" encoding="UTF-8"?>
+<opml version="2.0">
+  <head>
+    <title>Finviz News Full-Text RSS Feeds</title>
+    <dateCreated>{now_rfc}</dateCreated>
+  </head>
+  <body>
+    <outline text="Finviz" title="Finviz">
+      <outline type="rss" text="Finviz News &amp; Blogs (Full Text)" title="Finviz News &amp; Blogs (Full Text)" xmlUrl="{html.escape(base + '/rss.xml', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Finviz News (Full Text)" title="Finviz News (Full Text)" xmlUrl="{html.escape(base + '/news.xml', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Finviz Blogs (Full Text)" title="Finviz Blogs (Full Text)" xmlUrl="{html.escape(base + '/blogs.xml', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+    </outline>
+  </body>
+</opml>
+"""
 
 
 def generate_index_html(
@@ -656,6 +761,8 @@ def generate_index_html(
         )
 
     base_hint = site_url.rstrip("/") if site_url else ""
+    def abs_url(fname: str) -> str:
+        return f"{base_hint}/{fname}" if base_hint else fname
 
     return f"""<!DOCTYPE html>
 <html lang="ko">
@@ -663,9 +770,10 @@ def generate_index_html(
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>Finviz News Full-Text RSS</title>
-  <link rel="alternate" type="application/rss+xml" title="Finviz All (News + Blogs)" href="rss.xml" />
-  <link rel="alternate" type="application/rss+xml" title="Finviz News" href="news.xml" />
-  <link rel="alternate" type="application/rss+xml" title="Finviz Blogs" href="blogs.xml" />
+  <link rel="alternate" type="application/rss+xml" title="Finviz All (News + Blogs)" href="{html.escape(abs_url('rss.xml'), quote=True)}" />
+  <link rel="alternate" type="application/atom+xml" title="Finviz All (Atom)" href="{html.escape(abs_url('atom.xml'), quote=True)}" />
+  <link rel="alternate" type="application/rss+xml" title="Finviz News" href="{html.escape(abs_url('news.xml'), quote=True)}" />
+  <link rel="alternate" type="application/rss+xml" title="Finviz Blogs" href="{html.escape(abs_url('blogs.xml'), quote=True)}" />
   <style>
     :root {{ color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --border:#334155; }}
     @media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#475569; --accent:#0284c7; --ok:#16a34a; --warn:#d97706; --border:#e2e8f0; }} }}
@@ -673,14 +781,15 @@ def generate_index_html(
     .wrap {{ max-width:960px; margin:0 auto; }}
     h1 {{ margin:0 0 .4rem; font-size:1.75rem; }}
     .sub {{ color:var(--muted); margin:0 0 1.5rem; font-size:.95rem; }}
-    .feeds {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(260px,1fr)); gap:1rem; margin-bottom:2rem; }}
+    .feeds {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(260px,1fr)); gap:1rem; margin-bottom:1.25rem; }}
     .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:1rem 1.2rem; }}
     .card h2 {{ margin:0 0 .35rem; font-size:1.05rem; }}
     .card p {{ margin:0 0 .75rem; color:var(--muted); font-size:.88rem; }}
     .url-row {{ display:flex; gap:.5rem; align-items:center; }}
     .url-row input {{ flex:1; min-width:0; padding:.45rem .6rem; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--fg); font-size:.82rem; }}
-    button {{ padding:.45rem .75rem; border-radius:8px; border:none; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; font-size:.82rem; }}
-    button:hover {{ opacity:.9; }}
+    button, .btn {{ padding:.45rem .75rem; border-radius:8px; border:none; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; font-size:.82rem; text-decoration:none; display:inline-block; }}
+    button:hover, .btn:hover {{ opacity:.9; text-decoration:none; }}
+    .extra {{ display:flex; flex-wrap:wrap; gap:.75rem; align-items:center; margin-bottom:1.5rem; font-size:.88rem; color:var(--muted); }}
     .stats {{ font-size:.9rem; color:var(--muted); margin-bottom:1rem; }}
     table {{ width:100%; border-collapse:collapse; background:var(--card); border:1px solid var(--border); border-radius:12px; overflow:hidden; font-size:.88rem; }}
     th, td {{ padding:.6rem .75rem; border-bottom:1px solid var(--border); text-align:left; }}
@@ -697,35 +806,42 @@ def generate_index_html(
   <div class="wrap">
     <h1>Finviz News 원문 RSS 구독</h1>
     <p class="sub">
-      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a> 기사의 본문을 자동 추출해 RSS 2.0으로 제공합니다.
+      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a> 기사의 본문을 자동 추출해 RSS 2.0 / Atom 1.0으로 제공합니다.
       (GitHub Actions 자동 갱신)
     </p>
 
     <div class="feeds">
       <div class="card">
         <h2>전체 피드 (News + Blogs)</h2>
-        <p>뉴스와 블로그 {total_count}개 기사 통합 구독</p>
+        <p>최신 뉴스·블로그 {total_count}개 기사 통합 구독</p>
         <div class="url-row">
-          <input id="u-all" readonly value="{html.escape(base_hint + '/rss.xml' if base_hint else 'rss.xml')}" />
+          <input id="u-all" readonly value="{html.escape(abs_url('rss.xml'))}" />
           <button onclick="copyUrl('u-all', this)">복사</button>
         </div>
       </div>
       <div class="card">
         <h2>News 전용</h2>
-        <p>Finviz News 영역 {news_count}개 기사</p>
+        <p>Finviz News 영역 최신 {news_count}개 기사</p>
         <div class="url-row">
-          <input id="u-news" readonly value="{html.escape(base_hint + '/news.xml' if base_hint else 'news.xml')}" />
+          <input id="u-news" readonly value="{html.escape(abs_url('news.xml'))}" />
           <button onclick="copyUrl('u-news', this)">복사</button>
         </div>
       </div>
       <div class="card">
         <h2>Blogs 전용</h2>
-        <p>Finviz Blogs 영역 {blogs_count}개 글</p>
+        <p>Finviz Blogs 영역 최신 {blogs_count}개 글</p>
         <div class="url-row">
-          <input id="u-blogs" readonly value="{html.escape(base_hint + '/blogs.xml' if base_hint else 'blogs.xml')}" />
+          <input id="u-blogs" readonly value="{html.escape(abs_url('blogs.xml'))}" />
           <button onclick="copyUrl('u-blogs', this)">복사</button>
         </div>
       </div>
+    </div>
+
+    <div class="extra">
+      <span>대체 형식:</span>
+      <a href="feed.rss">feed.rss</a>
+      <a href="atom.xml">atom.xml (Atom 1.0)</a>
+      <a class="btn" href="finviz.opml" download="finviz.opml">OPML 다운로드 (Pluma 등 일괄 가져오기)</a>
     </div>
 
     <div class="stats">
@@ -768,7 +884,9 @@ def main() -> int:
     parser.add_argument("--out-dir", default="dist", help="Output directory for RSS XML & HTML files")
     parser.add_argument("--cache-file", default="cache/articles.json", help="Path to article cache JSON")
     parser.add_argument("--site-url", default=os.environ.get("SITE_URL", ""), help="Public base URL of GitHub Pages")
-    parser.add_argument("--limit", type=int, default=None, help="Optional max items per section (for testing)")
+    parser.add_argument("--limit", type=int, default=None, help="Optional max items per section to fetch")
+    parser.add_argument("--max-all", type=int, default=60, help="Max items in combined rss.xml / atom.xml")
+    parser.add_argument("--max-section", type=int, default=50, help="Max items in news.xml / blogs.xml")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent article fetch workers")
     args = parser.parse_args()
 
@@ -825,16 +943,23 @@ def main() -> int:
         entries.append((item, art, pub_dt))
 
     entries.sort(key=lambda tup: tup[2], reverse=True)
-    news_entries = [e for e in entries if e[0].section == "News"]
-    blogs_entries = [e for e in entries if e[0].section == "Blogs"]
+    all_entries = entries[: args.max_all]
+    news_entries = [e for e in entries if e[0].section == "News"][: args.max_section]
+    blogs_entries = [e for e in entries if e[0].section == "Blogs"][: args.max_section]
 
     base_url = args.site_url.rstrip("/")
-    feeds = [
+    rss_feeds = [
         (
             "rss.xml",
             "Finviz News & Blogs (Full Text)",
             "Full-text RSS feed generated from https://finviz.com/news (News + Blogs)",
-            entries,
+            all_entries,
+        ),
+        (
+            "feed.rss",
+            "Finviz News & Blogs (Full Text)",
+            "Full-text RSS feed generated from https://finviz.com/news (News + Blogs)",
+            all_entries,
         ),
         (
             "news.xml",
@@ -850,18 +975,30 @@ def main() -> int:
         ),
     ]
 
-    for filename, title, desc, feed_entries in feeds:
+    for filename, title, desc, feed_entries in rss_feeds:
         self_url = f"{base_url}/{filename}" if base_url else ""
         xml_str = generate_rss_xml(title, desc, self_url, feed_entries)
         (out_dir / filename).write_text(xml_str, encoding="utf-8")
 
-    index_html = generate_index_html(base_url, entries, len(news_entries), len(blogs_entries))
+    atom_self = f"{base_url}/atom.xml" if base_url else ""
+    atom_xml = generate_atom_xml(
+        "Finviz News & Blogs (Full Text)",
+        "Full-text Atom feed generated from https://finviz.com/news",
+        atom_self,
+        all_entries,
+    )
+    (out_dir / "atom.xml").write_text(atom_xml, encoding="utf-8")
+
+    (out_dir / "finviz.opml").write_text(generate_opml(base_url), encoding="utf-8")
+
+    index_html = generate_index_html(base_url, all_entries, len(news_entries), len(blogs_entries))
     (out_dir / "index.html").write_text(index_html, encoding="utf-8")
 
-    full_ok = sum(1 for _, art, _ in entries if art.full_text)
+    full_ok = sum(1 for _, art, _ in all_entries if art.full_text)
     print(
-        f"Done! Generated rss.xml ({len(entries)}), news.xml ({len(news_entries)}), "
-        f"blogs.xml ({len(blogs_entries)}). Full-text extracted: {full_ok}/{len(entries)}"
+        f"Done! Generated rss.xml/feed.rss/atom.xml ({len(all_entries)}), "
+        f"news.xml ({len(news_entries)}), blogs.xml ({len(blogs_entries)}), finviz.opml. "
+        f"Full-text extracted: {full_ok}/{len(all_entries)}"
     )
     return 0
 
