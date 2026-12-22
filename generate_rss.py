@@ -19,7 +19,7 @@ import os
 import re
 import sys
 import time
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -174,6 +174,171 @@ class ExtractedArticle:
     published_iso: str
     fetched_at: float
     error: str = ""
+    title_ko: str = ""
+    content_html_ko: str = ""
+    summary_ko: str = ""
+    translated_ko: bool = False
+
+
+ARTICLE_FIELDS = {f.name for f in fields(ExtractedArticle)}
+GOOGLE_TRANSLATE_URL = "https://translate.googleapis.com/translate_a/single"
+TRANSLATABLE_BLOCK_TAGS = ("h1", "h2", "h3", "h4", "h5", "h6", "p", "li", "blockquote", "figcaption", "td", "th")
+
+
+def article_from_cache_dict(data: dict[str, Any]) -> ExtractedArticle:
+    filtered = {k: v for k, v in data.items() if k in ARTICLE_FIELDS}
+    return ExtractedArticle(**filtered)
+
+
+def google_translate_chunk(text: str, client: httpx.Client, retries: int = 3) -> str:
+    """Translate an English text chunk into Korean using Google Translate free endpoint."""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+    params = {"client": "gtx", "sl": "en", "tl": "ko", "dt": "t"}
+    last_err: Exception | None = None
+    for attempt in range(retries):
+        try:
+            resp = client.post(GOOGLE_TRANSLATE_URL, params=params, data={"q": cleaned}, timeout=15.0)
+            if resp.status_code == 429:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            resp.raise_for_status()
+            payload = resp.json()
+            if isinstance(payload, list) and payload and isinstance(payload[0], list):
+                translated = "".join(seg[0] for seg in payload[0] if isinstance(seg, list) and seg and seg[0])
+                if translated.strip():
+                    time.sleep(0.12)
+                    return translated.strip()
+        except Exception as exc:
+            last_err = exc
+            time.sleep(0.8 * (attempt + 1))
+    raise RuntimeError(f"Google Translate failed: {last_err}")
+
+
+def split_long_text(text: str, max_len: int = 3200) -> list[str]:
+    if len(text) <= max_len:
+        return [text]
+    sentences = re.split(r"(?<=[.!?])\s+", text)
+    chunks: list[str] = []
+    cur = ""
+    for sent in sentences:
+        if len(sent) > max_len:
+            if cur:
+                chunks.append(cur.strip())
+                cur = ""
+            for i in range(0, len(sent), max_len):
+                chunks.append(sent[i : i + max_len])
+        elif len(cur) + len(sent) + 1 > max_len:
+            chunks.append(cur.strip())
+            cur = sent
+        else:
+            cur = f"{cur} {sent}".strip() if cur else sent
+    if cur:
+        chunks.append(cur.strip())
+    return chunks
+
+
+def translate_single_block(text: str, client: httpx.Client) -> str:
+    parts = split_long_text(text, max_len=3200)
+    translated_parts = [google_translate_chunk(p, client) for p in parts]
+    return " ".join(translated_parts).strip()
+
+
+def translate_blocks_to_ko(texts: list[str], client: httpx.Client, max_batch_chars: int = 3400, max_batch_items: int = 12) -> list[str]:
+    """Batch-translate leaf text blocks while preserving 1-to-1 alignment."""
+    results: list[str] = []
+    batch: list[str] = []
+    batch_len = 0
+
+    def flush_batch() -> None:
+        nonlocal batch, batch_len
+        if not batch:
+            return
+        if len(batch) == 1:
+            results.append(translate_single_block(batch[0], client))
+        else:
+            joined = "\n\n".join(batch)
+            translated = google_translate_chunk(joined, client)
+            pieces = [p.strip() for p in re.split(r"\n{2,}", translated) if p.strip()]
+            if len(pieces) == len(batch):
+                results.extend(pieces)
+            else:
+                # Fallback to per-block translation to guarantee exact 1-to-1 alignment
+                for single in batch:
+                    results.append(translate_single_block(single, client))
+        batch = []
+        batch_len = 0
+
+    for raw in texts:
+        norm = re.sub(r"\s+", " ", raw).strip()
+        if not norm:
+            flush_batch()
+            results.append("")
+            continue
+        if len(norm) > max_batch_chars:
+            flush_batch()
+            results.append(translate_single_block(norm, client))
+            continue
+        if batch and (batch_len + len(norm) + 2 > max_batch_chars or len(batch) >= max_batch_items):
+            flush_batch()
+        batch.append(norm)
+        batch_len += len(norm) + 2
+
+    flush_batch()
+    return results
+
+
+def translate_article_to_ko(item: NewsItem, article: ExtractedArticle) -> ExtractedArticle:
+    """Translate article title and sanitized HTML body into Korean, preserving structure and images."""
+    base_url = article.final_url or item.url
+    cleaned_html = sanitize_html_fragment(article.content_html, base_url=base_url)
+    soup = BeautifulSoup(f"<div>{cleaned_html}</div>", "lxml")
+    container = soup.body.div if (soup.body and soup.body.div) else soup
+
+    # Collect leaf block elements that contain translatable text
+    target_tags = []
+    for tag in container.find_all(TRANSLATABLE_BLOCK_TAGS):
+        if tag.find(TRANSLATABLE_BLOCK_TAGS):
+            continue
+        text = re.sub(r"\s+", " ", tag.get_text(" ", strip=True)).strip()
+        if len(text) < 2:
+            continue
+        target_tags.append((tag, text))
+
+    # Index 0 is the headline, remaining indices are leaf HTML blocks
+    texts_to_translate = [item.title] + [txt for _, txt in target_tags]
+
+    try:
+        with httpx.Client(headers=BROWSER_HEADERS, follow_redirects=True, timeout=15.0) as client:
+            translated_list = translate_blocks_to_ko(texts_to_translate, client)
+    except Exception:
+        return article
+
+    if not translated_list or len(translated_list) != len(texts_to_translate):
+        return article
+
+    title_ko = translated_list[0].strip() or item.title
+    for (tag, _), ko_text in zip(target_tags, translated_list[1:]):
+        if not ko_text:
+            continue
+        # Preserve any inline <img> tags inside the block before replacing text
+        imgs = tag.find_all("img")
+        detached_imgs = [img.extract() for img in imgs]
+        tag.clear()
+        for img in detached_imgs:
+            tag.append(img)
+        tag.append(ko_text)
+
+    content_html_ko = container.decode_contents().strip()
+    plain_ko = re.sub(r"\s+", " ", BeautifulSoup(content_html_ko, "lxml").get_text(" ", strip=True)).strip()
+    summary_ko = (plain_ko[:279].rstrip() + "…") if len(plain_ko) > 280 else plain_ko
+
+    article.title_ko = title_ko
+    article.content_html_ko = content_html_ko
+    article.summary_ko = summary_ko
+    article.translated_ko = True
+    return article
 
 
 def clean_xml_text(text: str) -> str:
@@ -609,35 +774,43 @@ def build_item_html(item: NewsItem, article: ExtractedArticle) -> str:
         meta_bits.append(f"By {html.escape(article.author)}")
     parts.append(f'<p>{" · ".join(meta_bits)}</p>')
 
-    if article.full_text and article.content_html:
-        cleaned_body = sanitize_html_fragment(article.content_html, base_url=article.final_url or item.url)
+    body_source = (
+        article.content_html_ko
+        if (article.translated_ko and article.content_html_ko)
+        else article.content_html
+    )
+
+    if article.full_text and body_source:
+        cleaned_body = sanitize_html_fragment(body_source, base_url=article.final_url or item.url)
         if article.image_url and "<img" not in cleaned_body.lower():
             parts.append(
                 f'<p><img src="{html.escape(article.image_url, quote=True)}" '
-                f'alt="{html.escape(item.title, quote=True)}" /></p>'
+                f'alt="{html.escape(article.title_ko or item.title, quote=True)}" /></p>'
             )
         parts.append(cleaned_body)
     else:
         if article.image_url:
             parts.append(
                 f'<p><img src="{html.escape(article.image_url, quote=True)}" '
-                f'alt="{html.escape(item.title, quote=True)}" /></p>'
+                f'alt="{html.escape(article.title_ko or item.title, quote=True)}" /></p>'
             )
         if article.summary_text:
             parts.append(f"<p>{html.escape(article.summary_text)}</p>")
-        parts.append(
-            "<p><em>※ 이 기사는 유료 구독(페이월) 또는 언론사 접근 제한으로 본문 전체를 "
-            "자동 추출하지 못했습니다. 아래 원문 링크에서 확인해 주세요.</em></p>"
-        )
 
-    parts.append(
-        f'<hr /><p><a href="{html.escape(item.url, quote=True)}">원문 보기 ({html.escape(item.source)})</a></p>'
+    footer_bits = []
+    if article.translated_ko and article.title_ko:
+        footer_bits.append(f"원문 제목: {html.escape(item.title)}")
+    footer_bits.append(
+        f'<a href="{html.escape(item.url, quote=True)}">원문 보기 ({html.escape(item.source)})</a>'
     )
+    parts.append(f'<hr /><p>{"<br />".join(footer_bits)}</p>')
     return "\n".join(parts)
 
 
 def build_item_summary(item: NewsItem, article: ExtractedArticle, max_chars: int = 280) -> str:
-    if article.summary_text:
+    if article.translated_ko and article.summary_ko:
+        text = article.summary_ko.strip()
+    elif article.summary_text:
         text = article.summary_text.strip()
     elif article.full_text and article.content_html:
         text = BeautifulSoup(article.content_html, "lxml").get_text(" ", strip=True)
@@ -647,6 +820,11 @@ def build_item_summary(item: NewsItem, article: ExtractedArticle, max_chars: int
     if len(text) > max_chars:
         text = text[: max_chars - 1].rstrip() + "…"
     return clean_xml_text(text)
+
+
+def display_item_title(item: NewsItem, article: ExtractedArticle) -> str:
+    headline = article.title_ko.strip() if (article.translated_ko and article.title_ko.strip()) else item.title
+    return clean_xml_text(f"[{item.source}] {headline}")
 
 
 def resolve_item_pubdate(item: NewsItem, article: ExtractedArticle) -> datetime:
@@ -676,7 +854,7 @@ def generate_rss_xml(
         f"    <title>{html.escape(clean_xml_text(feed_title))}</title>",
         f"    <link>{html.escape(FINVIZ_NEWS_URL)}</link>",
         f"    <description>{html.escape(clean_xml_text(feed_description))}</description>",
-        "    <language>en-us</language>",
+        "    <language>ko</language>",
         f"    <lastBuildDate>{now_rfc}</lastBuildDate>",
         "    <ttl>30</ttl>",
     ]
@@ -691,7 +869,7 @@ def generate_rss_xml(
         cdata = escape_cdata(content_html)
         summary_text = build_item_summary(item, article)
         pub_rfc = email.utils.format_datetime(pub_dt.astimezone(timezone.utc))
-        title_text = clean_xml_text(f"[{item.source}] {item.title}")
+        title_text = display_item_title(item, article)
         author_text = clean_xml_text(article.author or item.source)
 
         lines.extend(
@@ -724,7 +902,7 @@ def generate_atom_xml(
     feed_id = self_url or f"{FINVIZ_NEWS_URL}#atom"
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
-        '<feed xmlns="http://www.w3.org/2005/Atom">',
+        '<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="ko">',
         f"  <id>{html.escape(feed_id)}</id>",
         f"  <title>{html.escape(clean_xml_text(feed_title))}</title>",
         f"  <subtitle>{html.escape(clean_xml_text(feed_subtitle))}</subtitle>",
@@ -740,7 +918,7 @@ def generate_atom_xml(
         content_html = build_item_html(item, article)
         summary_text = build_item_summary(item, article)
         updated_iso = pub_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-        title_text = clean_xml_text(f"[{item.source}] {item.title}")
+        title_text = display_item_title(item, article)
         author_text = clean_xml_text(article.author or item.source)
 
         lines.extend(
@@ -792,24 +970,24 @@ def generate_index_html(
 ) -> str:
     now_utc = datetime.now(timezone.utc)
     now_kst = now_utc.astimezone(KST_TZ)
-    full_count = sum(1 for _, art, _ in all_entries if art.full_text)
     total_count = len(all_entries)
-    pct = round((full_count / total_count) * 100) if total_count else 0
+    ko_count = sum(1 for _, art, _ in all_entries if art.translated_ko)
 
     rows_html = []
     for item, article, pub_dt in all_entries[:40]:
         badge = (
-            '<span class="badge ok">원문 포함</span>'
-            if article.full_text
-            else '<span class="badge partial">요약/링크</span>'
+            '<span class="badge ok">한글 원문</span>'
+            if article.translated_ko
+            else '<span class="badge partial">영문 원문</span>'
         )
+        display_title = article.title_ko if (article.translated_ko and article.title_ko) else item.title
         kst_str = pub_dt.astimezone(KST_TZ).strftime("%m-%d %H:%M")
         rows_html.append(
             f"""<tr>
               <td class="time">{html.escape(kst_str)}</td>
               <td class="src">{html.escape(item.source)}</td>
               <td class="sec">{html.escape(item.section)}</td>
-              <td><a href="{html.escape(item.url, quote=True)}" target="_blank" rel="noopener">{html.escape(item.title)}</a></td>
+              <td><a href="{html.escape(item.url, quote=True)}" target="_blank" rel="noopener" title="{html.escape(item.title, quote=True)}">{html.escape(display_title)}</a></td>
               <td>{badge}</td>
             </tr>"""
         )
@@ -823,11 +1001,11 @@ def generate_index_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Finviz News Full-Text RSS</title>
-  <link rel="alternate" type="application/rss+xml" title="Finviz All (News + Blogs)" href="{html.escape(abs_url('rss.xml'), quote=True)}" />
-  <link rel="alternate" type="application/atom+xml" title="Finviz All (Atom)" href="{html.escape(abs_url('atom.xml'), quote=True)}" />
-  <link rel="alternate" type="application/rss+xml" title="Finviz News" href="{html.escape(abs_url('news.xml'), quote=True)}" />
-  <link rel="alternate" type="application/rss+xml" title="Finviz Blogs" href="{html.escape(abs_url('blogs.xml'), quote=True)}" />
+  <title>Finviz News 한글 원문 RSS</title>
+  <link rel="alternate" type="application/rss+xml" title="Finviz 뉴스 &amp; 블로그 (한글 원문)" href="{html.escape(abs_url('feed.rss'), quote=True)}" />
+  <link rel="alternate" type="application/atom+xml" title="Finviz 뉴스 &amp; 블로그 (Atom)" href="{html.escape(abs_url('atom.xml'), quote=True)}" />
+  <link rel="alternate" type="application/rss+xml" title="Finviz 뉴스 (한글 원문)" href="{html.escape(abs_url('news.rss'), quote=True)}" />
+  <link rel="alternate" type="application/rss+xml" title="Finviz 블로그 (한글 원문)" href="{html.escape(abs_url('blogs.rss'), quote=True)}" />
   <style>
     :root {{ color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --border:#334155; }}
     @media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#475569; --accent:#0284c7; --ok:#16a34a; --warn:#d97706; --border:#e2e8f0; }} }}
@@ -858,15 +1036,15 @@ def generate_index_html(
 </head>
 <body>
   <div class="wrap">
-    <h1>Finviz News 원문 RSS 구독</h1>
+    <h1>Finviz News 한글 원문 RSS 구독</h1>
     <p class="sub">
-      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a>에서 유료·접근제한 뉴스를 제외하고 원문 전체를 읽을 수 있는 무료 기사만 모아 RSS 2.0 / Atom 1.0으로 제공합니다.
+      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a>에서 유료·접근제한 뉴스를 제외하고 무료 기사 원문을 한글로 자동 번역해 RSS 2.0 / Atom 1.0으로 제공합니다.
     </p>
 
     <div class="feeds">
       <div class="card">
         <h2>전체 피드 (News + Blogs)</h2>
-        <p>최신 무료 원문 기사 {total_count}개 통합 구독</p>
+        <p>최신 한글 원문 기사 {total_count}개 통합 구독</p>
         <div class="url-row">
           <input id="u-all" readonly value="{html.escape(abs_url('feed.rss'))}" />
           <button onclick="copyUrl('u-all', this)">복사</button>
@@ -874,7 +1052,7 @@ def generate_index_html(
       </div>
       <div class="card">
         <h2>News 전용</h2>
-        <p>Finviz News 무료 원문 기사 {news_count}개</p>
+        <p>Finviz News 한글 원문 기사 {news_count}개</p>
         <div class="url-row">
           <input id="u-news" readonly value="{html.escape(abs_url('news.rss'))}" />
           <button onclick="copyUrl('u-news', this)">복사</button>
@@ -882,7 +1060,7 @@ def generate_index_html(
       </div>
       <div class="card">
         <h2>Blogs 전용</h2>
-        <p>Finviz Blogs 무료 원문 글 {blogs_count}개</p>
+        <p>Finviz Blogs 한글 원문 글 {blogs_count}개</p>
         <div class="url-row">
           <input id="u-blogs" readonly value="{html.escape(abs_url('blogs.rss'))}" />
           <button onclick="copyUrl('u-blogs', this)">복사</button>
@@ -901,7 +1079,7 @@ def generate_index_html(
 
     <div class="stats">
       최근 갱신: <strong>{now_kst.strftime('%Y-%m-%d %H:%M KST')}</strong> ({now_utc.strftime('%H:%M UTC')}) ·
-      무료 원문 기사: <strong>{full_count}건 (유료·접근제한 기사 제외)</strong>
+      한글 번역 완료: <strong>{ko_count}/{total_count}건 (유료·접근제한 기사 제외)</strong>
     </div>
 
     <table>
@@ -935,7 +1113,7 @@ def generate_index_html(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate full-text RSS feeds from Finviz News.")
+    parser = argparse.ArgumentParser(description="Generate Korean full-text RSS feeds from Finviz News.")
     parser.add_argument("--out-dir", default="dist", help="Output directory for RSS XML & HTML files")
     parser.add_argument("--cache-file", default="cache/articles.json", help="Path to article cache JSON")
     parser.add_argument("--site-url", default=os.environ.get("SITE_URL", ""), help="Public base URL of GitHub Pages")
@@ -943,6 +1121,8 @@ def main() -> int:
     parser.add_argument("--max-all", type=int, default=60, help="Max items in combined rss.xml / atom.xml")
     parser.add_argument("--max-section", type=int, default=50, help="Max items in news.xml / blogs.xml")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent article fetch workers")
+    parser.add_argument("--translate-workers", type=int, default=3, help="Concurrent Google Translate workers")
+    parser.add_argument("--no-translate", action="store_true", help="Skip Korean translation")
     args = parser.parse_args()
 
     out_dir = Path(args.out_dir)
@@ -972,7 +1152,7 @@ def main() -> int:
             is_full = bool(cached.get("full_text", False))
             # Reuse successful extractions for 7 days; retry failed ones after 6 hours
             if (is_full and age_sec < 7 * 86400) or (not is_full and age_sec < 6 * 3600):
-                articles_by_key[item.canonical_url] = ExtractedArticle(**cached)
+                articles_by_key[item.canonical_url] = article_from_cache_dict(cached)
                 continue
         to_fetch.append(item)
 
@@ -994,8 +1174,6 @@ def main() -> int:
                 if done_count % 20 == 0 or done_count == len(to_fetch):
                     print(f"  Fetched {done_count}/{len(to_fetch)} articles")
 
-    save_cache(cache_path, cache)
-
     entries: list[tuple[NewsItem, ExtractedArticle, datetime]] = []
     skipped_unreadable = 0
     for item in items:
@@ -1016,42 +1194,76 @@ def main() -> int:
     news_entries = [e for e in entries if e[0].section == "News"][: args.max_section]
     blogs_entries = [e for e in entries if e[0].section == "Blogs"][: args.max_section]
 
+    # Translate only active feed entries that are not yet translated in cache
+    if not args.no_translate:
+        active_map: dict[str, tuple[NewsItem, ExtractedArticle]] = {}
+        for item, art, _ in all_entries + news_entries + blogs_entries:
+            if item.canonical_url not in active_map:
+                active_map[item.canonical_url] = (item, art)
+
+        to_translate = [
+            (item, art)
+            for item, art in active_map.values()
+            if not art.translated_ko or not art.content_html_ko
+        ]
+        print(
+            f"Translation cache hits: {len(active_map) - len(to_translate)}, "
+            f"translating {len(to_translate)} articles to Korean..."
+        )
+        if to_translate:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.translate_workers) as pool:
+                future_map = {
+                    pool.submit(translate_article_to_ko, item, art): item
+                    for item, art in to_translate
+                }
+                done_tr = 0
+                for fut in concurrent.futures.as_completed(future_map):
+                    item = future_map[fut]
+                    translated_art = fut.result()
+                    articles_by_key[item.canonical_url] = translated_art
+                    cache[item.canonical_url] = asdict(translated_art)
+                    done_tr += 1
+                    if done_tr % 10 == 0 or done_tr == len(to_translate):
+                        print(f"  Translated {done_tr}/{len(to_translate)} articles")
+
+    save_cache(cache_path, cache)
+
     base_url = args.site_url.rstrip("/")
     rss_feeds = [
         (
             "rss.xml",
-            "Finviz News & Blogs (Full Text)",
-            "Free full-text RSS feed generated from https://finviz.com/news (paywalled articles excluded)",
+            "Finviz 뉴스 & 블로그 (한글 원문)",
+            "Finviz News 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
             all_entries,
         ),
         (
             "feed.rss",
-            "Finviz News & Blogs (Full Text)",
-            "Free full-text RSS feed generated from https://finviz.com/news (paywalled articles excluded)",
+            "Finviz 뉴스 & 블로그 (한글 원문)",
+            "Finviz News 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
             all_entries,
         ),
         (
             "news.xml",
-            "Finviz News (Full Text)",
-            "Free full-text RSS feed generated from https://finviz.com/news (News section, paywalled excluded)",
+            "Finviz 뉴스 (한글 원문)",
+            "Finviz News 섹션 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
             news_entries,
         ),
         (
             "news.rss",
-            "Finviz News (Full Text)",
-            "Free full-text RSS feed generated from https://finviz.com/news (News section, paywalled excluded)",
+            "Finviz 뉴스 (한글 원문)",
+            "Finviz News 섹션 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
             news_entries,
         ),
         (
             "blogs.xml",
-            "Finviz Blogs (Full Text)",
-            "Free full-text RSS feed generated from https://finviz.com/news (Blogs section, paywalled excluded)",
+            "Finviz 블로그 (한글 원문)",
+            "Finviz Blogs 섹션 무료 글 원문 한글 번역 RSS 피드 (유료 기사 제외)",
             blogs_entries,
         ),
         (
             "blogs.rss",
-            "Finviz Blogs (Full Text)",
-            "Free full-text RSS feed generated from https://finviz.com/news (Blogs section, paywalled excluded)",
+            "Finviz 블로그 (한글 원문)",
+            "Finviz Blogs 섹션 무료 글 원문 한글 번역 RSS 피드 (유료 기사 제외)",
             blogs_entries,
         ),
     ]
@@ -1063,8 +1275,8 @@ def main() -> int:
 
     atom_self = f"{base_url}/atom.xml" if base_url else ""
     atom_xml = generate_atom_xml(
-        "Finviz News & Blogs (Full Text)",
-        "Free full-text Atom feed generated from https://finviz.com/news (paywalled articles excluded)",
+        "Finviz 뉴스 & 블로그 (한글 원문)",
+        "Finviz News 무료 기사 원문 한글 번역 Atom 피드 (유료 기사 제외)",
         atom_self,
         all_entries,
     )
@@ -1075,8 +1287,10 @@ def main() -> int:
     index_html = generate_index_html(base_url, all_entries, len(news_entries), len(blogs_entries))
     (out_dir / "index.html").write_text(index_html, encoding="utf-8")
 
+    ko_ok = sum(1 for _, art, _ in all_entries if art.translated_ko)
     print(
         f"Done! Excluded {skipped_paywall_domains} paywalled-domain + {skipped_unreadable} restricted/non-article items. "
+        f"Korean translated: {ko_ok}/{len(all_entries)}. "
         f"Generated feed.rss/rss.xml/atom.xml ({len(all_entries)}), "
         f"news.rss/news.xml ({len(news_entries)}), blogs.rss/blogs.xml ({len(blogs_entries)}), finviz.opml."
     )
