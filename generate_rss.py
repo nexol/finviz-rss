@@ -1182,7 +1182,8 @@ def generate_index_html(
       <a href="news.xml">news.xml</a>
       <a href="blogs.xml">blogs.xml</a>
       <a href="atom.xml">atom.xml (Atom 1.0)</a>
-      <a class="btn" href="finviz.opml" download="finviz.opml">OPML 다운로드 (Pluma 등 일괄 가져오기)</a>
+      <a class="btn" href="finviz.opml" download="finviz.opml">OPML 다운로드</a>
+      <a class="btn" href="ted.html" style="background:#e11d48;">TED 한글 대본 RSS →</a>
     </div>
 
     <div class="stats">
