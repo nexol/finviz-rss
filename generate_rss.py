@@ -85,6 +85,69 @@ TRACKING_QUERY_PARAMS = {
 
 XML_ILLEGAL_RE = re.compile(r"[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]")
 
+# Paid / hard-paywall / login-wall news outlets excluded from the free full-text feed
+PAYWALLED_DOMAINS = (
+    "bloomberg.com",
+    "wsj.com",
+    "barrons.com",
+    "ft.com",
+    "nytimes.com",
+    "reuters.com",
+    "marketwatch.com",
+    "seekingalpha.com",
+    "economist.com",
+    "theinformation.com",
+    "investors.com",
+    "businessinsider.com",
+    "washingtonpost.com",
+    "hbr.org",
+    "theglobeandmail.com",
+    "telegraph.co.uk",
+    "thetimes.co.uk",
+    "thetimes.com",
+)
+
+PAYWALL_TEXT_MARKERS = (
+    "please verify you are a human",
+    "enable javascript and cookies to continue",
+    "access to this page has been denied",
+    "pardon our interruption",
+    "checking if the site connection is secure",
+    "this post is for paid subscribers",
+    "subscribe to continue reading",
+    "already a paid subscriber",
+    "sign in to read the full",
+    "upgrade to paid",
+    "become a paid subscriber",
+    "this article is for subscribers",
+    "for subscribers only",
+    "unlock this article",
+    "create a free account to continue reading",
+)
+
+
+def is_paywalled_url(url: str) -> bool:
+    host = urlparse(url or "").netloc.lower()
+    if host.startswith("www."):
+        host = host[4:]
+    return any(host == d or host.endswith("." + d) for d in PAYWALLED_DOMAINS)
+
+
+def is_paywall_or_non_article_content(content_html: str, url: str = "") -> bool:
+    if not content_html:
+        return True
+    plain = BeautifulSoup(content_html, "lxml").get_text(" ", strip=True)
+    plain_len = len(plain)
+    if plain_len < 180:
+        return True
+    low = plain.lower()
+    if plain_len < 2200 and any(marker in low for marker in PAYWALL_TEXT_MARKERS):
+        return True
+    # Fox Business /video/ pages often only scrape the live TV schedule sidebar
+    if "foxbusiness.com/video/" in (url or "").lower() and "all times eastern" in low and "fox business channel" in low:
+        return True
+    return False
+
 
 @dataclass
 class NewsItem:
@@ -490,21 +553,12 @@ def fetch_and_extract_article(url: str) -> ExtractedArticle:
         extracted_html = text_to_html_paragraphs(ld_body)
         plain_len = len(ld_body)
 
-    full_text = plain_len >= 180
-
-    # Filter out obvious bot-wall / cookie-wall boilerplate disguised as text
-    if full_text:
-        lower_text = BeautifulSoup(extracted_html, "lxml").get_text(" ", strip=True).lower()
-        boilerplate_markers = (
-            "please verify you are a human",
-            "enable javascript and cookies to continue",
-            "access to this page has been denied",
-            "pardon our interruption",
-            "checking if the site connection is secure",
-        )
-        if any(marker in lower_text for marker in boilerplate_markers) and plain_len < 1200:
-            full_text = False
-            extracted_html = ""
+    full_text = (
+        not is_paywalled_url(final_url)
+        and not is_paywall_or_non_article_content(extracted_html, url=final_url)
+    )
+    if not full_text:
+        extracted_html = ""
 
     return ExtractedArticle(
         url=url,
@@ -721,9 +775,9 @@ def generate_opml(site_url: str) -> str:
   </head>
   <body>
     <outline text="Finviz" title="Finviz">
-      <outline type="rss" text="Finviz News &amp; Blogs (Full Text)" title="Finviz News &amp; Blogs (Full Text)" xmlUrl="{html.escape(base + '/rss.xml', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
-      <outline type="rss" text="Finviz News (Full Text)" title="Finviz News (Full Text)" xmlUrl="{html.escape(base + '/news.xml', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
-      <outline type="rss" text="Finviz Blogs (Full Text)" title="Finviz Blogs (Full Text)" xmlUrl="{html.escape(base + '/blogs.xml', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Finviz News &amp; Blogs (Full Text)" title="Finviz News &amp; Blogs (Full Text)" xmlUrl="{html.escape(base + '/feed.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Finviz News (Full Text)" title="Finviz News (Full Text)" xmlUrl="{html.escape(base + '/news.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Finviz Blogs (Full Text)" title="Finviz Blogs (Full Text)" xmlUrl="{html.escape(base + '/blogs.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
     </outline>
   </body>
 </opml>
@@ -806,32 +860,31 @@ def generate_index_html(
   <div class="wrap">
     <h1>Finviz News 원문 RSS 구독</h1>
     <p class="sub">
-      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a> 기사의 본문을 자동 추출해 RSS 2.0 / Atom 1.0으로 제공합니다.
-      (GitHub Actions 자동 갱신)
+      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a>에서 유료·접근제한 뉴스를 제외하고 원문 전체를 읽을 수 있는 무료 기사만 모아 RSS 2.0 / Atom 1.0으로 제공합니다.
     </p>
 
     <div class="feeds">
       <div class="card">
         <h2>전체 피드 (News + Blogs)</h2>
-        <p>최신 뉴스·블로그 {total_count}개 기사 통합 구독</p>
+        <p>최신 무료 원문 기사 {total_count}개 통합 구독</p>
         <div class="url-row">
-          <input id="u-all" readonly value="{html.escape(abs_url('rss.xml'))}" />
+          <input id="u-all" readonly value="{html.escape(abs_url('feed.rss'))}" />
           <button onclick="copyUrl('u-all', this)">복사</button>
         </div>
       </div>
       <div class="card">
         <h2>News 전용</h2>
-        <p>Finviz News 영역 최신 {news_count}개 기사</p>
+        <p>Finviz News 무료 원문 기사 {news_count}개</p>
         <div class="url-row">
-          <input id="u-news" readonly value="{html.escape(abs_url('news.xml'))}" />
+          <input id="u-news" readonly value="{html.escape(abs_url('news.rss'))}" />
           <button onclick="copyUrl('u-news', this)">복사</button>
         </div>
       </div>
       <div class="card">
         <h2>Blogs 전용</h2>
-        <p>Finviz Blogs 영역 최신 {blogs_count}개 글</p>
+        <p>Finviz Blogs 무료 원문 글 {blogs_count}개</p>
         <div class="url-row">
-          <input id="u-blogs" readonly value="{html.escape(abs_url('blogs.xml'))}" />
+          <input id="u-blogs" readonly value="{html.escape(abs_url('blogs.rss'))}" />
           <button onclick="copyUrl('u-blogs', this)">복사</button>
         </div>
       </div>
@@ -839,14 +892,16 @@ def generate_index_html(
 
     <div class="extra">
       <span>대체 형식:</span>
-      <a href="feed.rss">feed.rss</a>
+      <a href="rss.xml">rss.xml</a>
+      <a href="news.xml">news.xml</a>
+      <a href="blogs.xml">blogs.xml</a>
       <a href="atom.xml">atom.xml (Atom 1.0)</a>
       <a class="btn" href="finviz.opml" download="finviz.opml">OPML 다운로드 (Pluma 등 일괄 가져오기)</a>
     </div>
 
     <div class="stats">
       최근 갱신: <strong>{now_kst.strftime('%Y-%m-%d %H:%M KST')}</strong> ({now_utc.strftime('%H:%M UTC')}) ·
-      원문 추출 성공: <strong>{full_count}/{total_count} ({pct}%)</strong>
+      무료 원문 기사: <strong>{full_count}건 (유료·접근제한 기사 제외)</strong>
     </div>
 
     <table>
@@ -861,9 +916,9 @@ def generate_index_html(
   <script>
     const base = window.location.origin + window.location.pathname.replace(/index\\.html$/, '').replace(/\\/?$/, '/');
     if (window.location.protocol.startsWith('http')) {{
-      document.getElementById('u-all').value = base + 'rss.xml';
-      document.getElementById('u-news').value = base + 'news.xml';
-      document.getElementById('u-blogs').value = base + 'blogs.xml';
+      document.getElementById('u-all').value = base + 'feed.rss';
+      document.getElementById('u-news').value = base + 'news.rss';
+      document.getElementById('u-blogs').value = base + 'blogs.rss';
     }}
     function copyUrl(id, btn) {{
       const el = document.getElementById(id);
@@ -897,9 +952,14 @@ def main() -> int:
 
     print(f"Fetching {FINVIZ_NEWS_URL} ...")
     with httpx.Client(headers=BROWSER_HEADERS, follow_redirects=True, timeout=20.0) as client:
-        items = fetch_finviz_items(client, limit_per_section=args.limit)
+        raw_items = fetch_finviz_items(client, limit_per_section=args.limit)
 
-    print(f"Discovered {len(items)} items from Finviz News.")
+    items = [item for item in raw_items if not is_paywalled_url(item.url)]
+    skipped_paywall_domains = len(raw_items) - len(items)
+    print(
+        f"Discovered {len(raw_items)} items from Finviz News "
+        f"(excluded {skipped_paywall_domains} paywalled-domain items, keeping {len(items)})."
+    )
 
     now_ts = time.time()
     to_fetch: list[NewsItem] = []
@@ -937,8 +997,17 @@ def main() -> int:
     save_cache(cache_path, cache)
 
     entries: list[tuple[NewsItem, ExtractedArticle, datetime]] = []
+    skipped_unreadable = 0
     for item in items:
         art = articles_by_key[item.canonical_url]
+        final_url = art.final_url or item.url
+        if (
+            not art.full_text
+            or is_paywalled_url(final_url)
+            or is_paywall_or_non_article_content(art.content_html, url=final_url)
+        ):
+            skipped_unreadable += 1
+            continue
         pub_dt = resolve_item_pubdate(item, art)
         entries.append((item, art, pub_dt))
 
@@ -952,25 +1021,37 @@ def main() -> int:
         (
             "rss.xml",
             "Finviz News & Blogs (Full Text)",
-            "Full-text RSS feed generated from https://finviz.com/news (News + Blogs)",
+            "Free full-text RSS feed generated from https://finviz.com/news (paywalled articles excluded)",
             all_entries,
         ),
         (
             "feed.rss",
             "Finviz News & Blogs (Full Text)",
-            "Full-text RSS feed generated from https://finviz.com/news (News + Blogs)",
+            "Free full-text RSS feed generated from https://finviz.com/news (paywalled articles excluded)",
             all_entries,
         ),
         (
             "news.xml",
             "Finviz News (Full Text)",
-            "Full-text RSS feed generated from https://finviz.com/news (News section)",
+            "Free full-text RSS feed generated from https://finviz.com/news (News section, paywalled excluded)",
+            news_entries,
+        ),
+        (
+            "news.rss",
+            "Finviz News (Full Text)",
+            "Free full-text RSS feed generated from https://finviz.com/news (News section, paywalled excluded)",
             news_entries,
         ),
         (
             "blogs.xml",
             "Finviz Blogs (Full Text)",
-            "Full-text RSS feed generated from https://finviz.com/news (Blogs section)",
+            "Free full-text RSS feed generated from https://finviz.com/news (Blogs section, paywalled excluded)",
+            blogs_entries,
+        ),
+        (
+            "blogs.rss",
+            "Finviz Blogs (Full Text)",
+            "Free full-text RSS feed generated from https://finviz.com/news (Blogs section, paywalled excluded)",
             blogs_entries,
         ),
     ]
@@ -983,7 +1064,7 @@ def main() -> int:
     atom_self = f"{base_url}/atom.xml" if base_url else ""
     atom_xml = generate_atom_xml(
         "Finviz News & Blogs (Full Text)",
-        "Full-text Atom feed generated from https://finviz.com/news",
+        "Free full-text Atom feed generated from https://finviz.com/news (paywalled articles excluded)",
         atom_self,
         all_entries,
     )
@@ -994,11 +1075,10 @@ def main() -> int:
     index_html = generate_index_html(base_url, all_entries, len(news_entries), len(blogs_entries))
     (out_dir / "index.html").write_text(index_html, encoding="utf-8")
 
-    full_ok = sum(1 for _, art, _ in all_entries if art.full_text)
     print(
-        f"Done! Generated rss.xml/feed.rss/atom.xml ({len(all_entries)}), "
-        f"news.xml ({len(news_entries)}), blogs.xml ({len(blogs_entries)}), finviz.opml. "
-        f"Full-text extracted: {full_ok}/{len(all_entries)}"
+        f"Done! Excluded {skipped_paywall_domains} paywalled-domain + {skipped_unreadable} restricted/non-article items. "
+        f"Generated feed.rss/rss.xml/atom.xml ({len(all_entries)}), "
+        f"news.rss/news.xml ({len(news_entries)}), blogs.rss/blogs.xml ({len(blogs_entries)}), finviz.opml."
     )
     return 0
 
