@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import concurrent.futures
 import email.utils
+import hashlib
 import html
 import json
 import os
@@ -837,13 +838,115 @@ def resolve_item_pubdate(item: NewsItem, article: ExtractedArticle) -> datetime:
     return finviz_dt
 
 
+def article_page_relpath(canonical_url: str) -> str:
+    digest = hashlib.sha256(canonical_url.encode("utf-8")).hexdigest()[:16]
+    return f"articles/{digest}.html"
+
+
+def article_page_url(base_url: str, canonical_url: str, fallback_url: str) -> str:
+    base = base_url.rstrip("/")
+    if not base:
+        return fallback_url
+    return f"{base}/{article_page_relpath(canonical_url)}"
+
+
+def generate_article_page_html(
+    item: NewsItem,
+    article: ExtractedArticle,
+    pub_dt: datetime,
+    base_url: str,
+) -> str:
+    ko_title = article.title_ko.strip() if (article.translated_ko and article.title_ko.strip()) else item.title
+    summary = build_item_summary(item, article, max_chars=240)
+    kst_str = pub_dt.astimezone(KST_TZ).strftime("%Y-%m-%d %H:%M KST")
+    iso_pub = pub_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    page_url = article_page_url(base_url, item.canonical_url, item.url)
+
+    body_source = (
+        article.content_html_ko
+        if (article.translated_ko and article.content_html_ko)
+        else article.content_html
+    )
+    cleaned_body = sanitize_html_fragment(body_source, base_url=article.final_url or item.url)
+
+    lead_img_html = ""
+    if article.image_url and "<img" not in cleaned_body.lower():
+        lead_img_html = (
+            f'<figure><img src="{html.escape(article.image_url, quote=True)}" '
+            f'alt="{html.escape(ko_title, quote=True)}" /></figure>'
+        )
+
+    og_image_tag = (
+        f'\n  <meta property="og:image" content="{html.escape(article.image_url, quote=True)}" />'
+        if article.image_url
+        else ""
+    )
+    author_text = article.author or item.source
+    meta_line = f"{html.escape(item.source)} · {html.escape(item.section)}"
+    if article.author:
+        meta_line += f" · By {html.escape(article.author)}"
+    meta_line += f" · {html.escape(kst_str)}"
+
+    return f"""<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>[{html.escape(item.source)}] {html.escape(ko_title)}</title>
+  <meta name="description" content="{html.escape(summary, quote=True)}" />
+  <meta name="author" content="{html.escape(author_text, quote=True)}" />
+  <meta property="og:type" content="article" />
+  <meta property="og:title" content="{html.escape(ko_title, quote=True)}" />
+  <meta property="og:description" content="{html.escape(summary, quote=True)}" />
+  <meta property="og:url" content="{html.escape(page_url, quote=True)}" />{og_image_tag}
+  <meta property="article:published_time" content="{iso_pub}" />
+  <style>
+    :root {{ color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --border:#334155; }}
+    @media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#475569; --accent:#0284c7; --border:#e2e8f0; }} }}
+    body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Noto Sans KR", sans-serif; background:var(--bg); color:var(--fg); margin:0; padding:1.5rem 1rem 3rem; line-height:1.75; }}
+    main {{ max-width:760px; margin:0 auto; background:var(--card); border:1px solid var(--border); border-radius:14px; padding:1.75rem 1.5rem; }}
+    h1 {{ margin:0 0 .6rem; font-size:1.55rem; line-height:1.35; }}
+    .meta {{ color:var(--muted); font-size:.88rem; margin:0 0 1.4rem; }}
+    article img {{ max-width:100%; height:auto; border-radius:8px; display:block; margin:1rem auto; }}
+    article p {{ margin:0 0 1.05rem; }}
+    article h2, article h3 {{ margin:1.6rem 0 .6rem; line-height:1.35; }}
+    article blockquote {{ border-left:3px solid var(--accent); margin:1rem 0; padding:.2rem 1rem; color:var(--muted); }}
+    footer {{ margin-top:2rem; padding-top:1rem; border-top:1px solid var(--border); font-size:.9rem; color:var(--muted); }}
+    a {{ color:var(--accent); text-decoration:none; }}
+    a:hover {{ text-decoration:underline; }}
+  </style>
+</head>
+<body>
+  <main>
+    <article>
+      <header>
+        <h1>{html.escape(ko_title)}</h1>
+        <p class="meta">{meta_line}</p>
+      </header>
+      {lead_img_html}
+      <div class="article-body">
+        {cleaned_body}
+      </div>
+      <footer>
+        <p>원문 제목: {html.escape(item.title)}<br />
+        <a href="{html.escape(item.url, quote=True)}" target="_blank" rel="noopener noreferrer">영문 원문 보기 ({html.escape(item.source)})</a></p>
+      </footer>
+    </article>
+  </main>
+</body>
+</html>
+"""
+
+
 def generate_rss_xml(
     feed_title: str,
     feed_description: str,
     self_url: str,
+    base_url: str,
     entries: list[tuple[NewsItem, ExtractedArticle, datetime]],
 ) -> str:
     now_rfc = email.utils.format_datetime(datetime.now(timezone.utc))
+    channel_link = base_url.rstrip("/") + "/" if base_url else FINVIZ_NEWS_URL
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<rss version="2.0" '
@@ -852,7 +955,7 @@ def generate_rss_xml(
         'xmlns:atom="http://www.w3.org/2005/Atom">',
         "  <channel>",
         f"    <title>{html.escape(clean_xml_text(feed_title))}</title>",
-        f"    <link>{html.escape(FINVIZ_NEWS_URL)}</link>",
+        f"    <link>{html.escape(channel_link)}</link>",
         f"    <description>{html.escape(clean_xml_text(feed_description))}</description>",
         "    <language>ko</language>",
         f"    <lastBuildDate>{now_rfc}</lastBuildDate>",
@@ -871,13 +974,14 @@ def generate_rss_xml(
         pub_rfc = email.utils.format_datetime(pub_dt.astimezone(timezone.utc))
         title_text = display_item_title(item, article)
         author_text = clean_xml_text(article.author or item.source)
+        hosted_url = article_page_url(base_url, item.canonical_url, item.url)
 
         lines.extend(
             [
                 "    <item>",
                 f"      <title>{html.escape(title_text)}</title>",
-                f"      <link>{html.escape(item.url)}</link>",
-                f'      <guid isPermaLink="true">{html.escape(item.canonical_url)}</guid>',
+                f"      <link>{html.escape(hosted_url)}</link>",
+                f'      <guid isPermaLink="true">{html.escape(hosted_url)}</guid>',
                 f"      <pubDate>{pub_rfc}</pubDate>",
                 f"      <category>{html.escape(clean_xml_text(item.section))}</category>",
                 f"      <category>{html.escape(clean_xml_text(item.source))}</category>",
@@ -896,10 +1000,12 @@ def generate_atom_xml(
     feed_title: str,
     feed_subtitle: str,
     self_url: str,
+    base_url: str,
     entries: list[tuple[NewsItem, ExtractedArticle, datetime]],
 ) -> str:
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     feed_id = self_url or f"{FINVIZ_NEWS_URL}#atom"
+    alt_link = base_url.rstrip("/") + "/" if base_url else FINVIZ_NEWS_URL
     lines = [
         '<?xml version="1.0" encoding="UTF-8"?>',
         '<feed xmlns="http://www.w3.org/2005/Atom" xml:lang="ko">',
@@ -907,7 +1013,7 @@ def generate_atom_xml(
         f"  <title>{html.escape(clean_xml_text(feed_title))}</title>",
         f"  <subtitle>{html.escape(clean_xml_text(feed_subtitle))}</subtitle>",
         f"  <updated>{now_iso}</updated>",
-        f'  <link href="{html.escape(FINVIZ_NEWS_URL, quote=True)}" rel="alternate" type="text/html" />',
+        f'  <link href="{html.escape(alt_link, quote=True)}" rel="alternate" type="text/html" />',
     ]
     if self_url:
         lines.append(
@@ -920,13 +1026,14 @@ def generate_atom_xml(
         updated_iso = pub_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         title_text = display_item_title(item, article)
         author_text = clean_xml_text(article.author or item.source)
+        hosted_url = article_page_url(base_url, item.canonical_url, item.url)
 
         lines.extend(
             [
                 "  <entry>",
-                f"    <id>{html.escape(item.canonical_url)}</id>",
+                f"    <id>{html.escape(hosted_url)}</id>",
                 f"    <title>{html.escape(title_text)}</title>",
-                f'    <link href="{html.escape(item.url, quote=True)}" rel="alternate" type="text/html" />',
+                f'    <link href="{html.escape(hosted_url, quote=True)}" rel="alternate" type="text/html" />',
                 f"    <updated>{updated_iso}</updated>",
                 f"    <published>{updated_iso}</published>",
                 f"    <author><name>{html.escape(author_text)}</name></author>",
@@ -981,13 +1088,14 @@ def generate_index_html(
             else '<span class="badge partial">영문 원문</span>'
         )
         display_title = article.title_ko if (article.translated_ko and article.title_ko) else item.title
+        rel_page = article_page_relpath(item.canonical_url)
         kst_str = pub_dt.astimezone(KST_TZ).strftime("%m-%d %H:%M")
         rows_html.append(
             f"""<tr>
               <td class="time">{html.escape(kst_str)}</td>
               <td class="src">{html.escape(item.source)}</td>
               <td class="sec">{html.escape(item.section)}</td>
-              <td><a href="{html.escape(item.url, quote=True)}" target="_blank" rel="noopener" title="{html.escape(item.title, quote=True)}">{html.escape(display_title)}</a></td>
+              <td><a href="{html.escape(rel_page, quote=True)}" target="_blank" rel="noopener" title="{html.escape(item.title, quote=True)}">{html.escape(display_title)}</a> <a href="{html.escape(item.url, quote=True)}" target="_blank" rel="noopener" style="font-size:0.78em;opacity:0.7;">[원문]</a></td>
               <td>{badge}</td>
             </tr>"""
         )
@@ -1229,6 +1337,19 @@ def main() -> int:
     save_cache(cache_path, cache)
 
     base_url = args.site_url.rstrip("/")
+
+    # Generate standalone Korean HTML pages for every active article
+    articles_dir = out_dir / "articles"
+    articles_dir.mkdir(parents=True, exist_ok=True)
+    written_pages: set[str] = set()
+    for item, art, pub_dt in all_entries + news_entries + blogs_entries:
+        rel_path = article_page_relpath(item.canonical_url)
+        if rel_path in written_pages:
+            continue
+        written_pages.add(rel_path)
+        page_html = generate_article_page_html(item, art, pub_dt, base_url)
+        (out_dir / rel_path).write_text(page_html, encoding="utf-8")
+
     rss_feeds = [
         (
             "rss.xml",
@@ -1270,7 +1391,7 @@ def main() -> int:
 
     for filename, title, desc, feed_entries in rss_feeds:
         self_url = f"{base_url}/{filename}" if base_url else ""
-        xml_str = generate_rss_xml(title, desc, self_url, feed_entries)
+        xml_str = generate_rss_xml(title, desc, self_url, base_url, feed_entries)
         (out_dir / filename).write_text(xml_str, encoding="utf-8")
 
     atom_self = f"{base_url}/atom.xml" if base_url else ""
@@ -1278,6 +1399,7 @@ def main() -> int:
         "Finviz 뉴스 & 블로그 (한글 원문)",
         "Finviz News 무료 기사 원문 한글 번역 Atom 피드 (유료 기사 제외)",
         atom_self,
+        base_url,
         all_entries,
     )
     (out_dir / "atom.xml").write_text(atom_xml, encoding="utf-8")
@@ -1291,7 +1413,7 @@ def main() -> int:
     print(
         f"Done! Excluded {skipped_paywall_domains} paywalled-domain + {skipped_unreadable} restricted/non-article items. "
         f"Korean translated: {ko_ok}/{len(all_entries)}. "
-        f"Generated feed.rss/rss.xml/atom.xml ({len(all_entries)}), "
+        f"Generated {len(written_pages)} Korean article pages, feed.rss/rss.xml/atom.xml ({len(all_entries)}), "
         f"news.rss/news.xml ({len(news_entries)}), blogs.rss/blogs.xml ({len(blogs_entries)}), finviz.opml."
     )
     return 0
