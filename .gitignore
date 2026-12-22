@@ -3,4 +3,5 @@ __pycache__/
 *.pyc
 dist/
 cache/
+epubs/
 .DS_Store
