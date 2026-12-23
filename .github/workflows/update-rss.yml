@@ -2,7 +2,7 @@ name: Update Finviz Full-Text RSS
 
 on:
   schedule:
-    - cron: "*/30 * * * *"
+    - cron: "13,43 * * * *"
   workflow_dispatch:
   push:
     branches:
