@@ -32,6 +32,8 @@ import trafilatura
 from bs4 import BeautifulSoup
 
 FINVIZ_NEWS_URL = "https://finviz.com/news"
+FINVIZ_STOCKS_NEWS_URL = "https://finviz.com/news?v=3"
+YAHOO_FINANCE_NEWS_URL = "https://finance.yahoo.com/news/"
 ET_TZ = ZoneInfo("America/New_York")
 KST_TZ = ZoneInfo("Asia/Seoul")
 
@@ -67,6 +69,25 @@ SOURCE_DISPLAY_NAMES = {
     "thestreet": "TheStreet",
     "ibd": "Investor's Business Daily",
     "semianalysis": "SemiAnalysis",
+}
+
+DOMAIN_DISPLAY_NAMES = {
+    "finance.yahoo.com": "Yahoo Finance",
+    "cnbc.com": "CNBC",
+    "bbc.co.uk": "BBC",
+    "bbc.com": "BBC",
+    "foxbusiness.com": "Fox Business",
+    "fool.com": "Motley Fool",
+    "benzinga.com": "Benzinga",
+    "investing.com": "Investing.com",
+    "insidermonkey.com": "Insider Monkey",
+    "thestreet.com": "TheStreet",
+    "zacks.com": "Zacks",
+    "247wallst.com": "24/7 Wall St.",
+    "zerohedge.com": "ZeroHedge",
+    "realinvestmentadvice.com": "RIA",
+    "abnormalreturns.com": "Abnormal Returns",
+    "dailyreckoning.com": "Daily Reckoning",
 }
 
 TRACKING_QUERY_PARAMS = {
@@ -380,12 +401,35 @@ def format_source_name(slug: str, url: str) -> str:
     host = urlparse(url).netloc.lower()
     if host.startswith("www."):
         host = host[4:]
+    if host in DOMAIN_DISPLAY_NAMES:
+        return DOMAIN_DISPLAY_NAMES[host]
+    for dom, label in DOMAIN_DISPLAY_NAMES.items():
+        if host.endswith("." + dom):
+            return label
     return host or "Finviz"
 
 
 def parse_finviz_time(label: str, now_et: datetime, row_index: int) -> datetime:
-    """Parse Finviz Eastern Time labels such as '04:06AM' or 'Dec-21'."""
+    """Parse Finviz/Yahoo time labels: '04:06AM', 'Dec-21', '13 min', '2h ago', '1d ago'."""
     text = (label or "").strip()
+
+    # Format 0: Relative times ('13 min', '2 hours', '16h ago', '1d ago', '45m ago')
+    m_rel = re.search(
+        r"(\d+)\s*(min|mins|minute|minutes|m|hr|hrs|hour|hours|h|day|days|d)(?:\s+ago)?\b",
+        text,
+        re.IGNORECASE,
+    )
+    if m_rel:
+        val = int(m_rel.group(1))
+        unit = m_rel.group(2).lower()
+        if unit.startswith("m"):
+            delta = timedelta(minutes=val)
+        elif unit.startswith("h"):
+            delta = timedelta(hours=val)
+        else:
+            delta = timedelta(days=val)
+        return (now_et - delta - timedelta(seconds=row_index)).astimezone(timezone.utc)
+
     # Format 1: HH:MMAM / HH:MMPM (today in US Eastern Time)
     m_time = re.match(r"^(\d{1,2}):(\d{2})(AM|PM)$", text, re.IGNORECASE)
     if m_time:
@@ -420,24 +464,23 @@ def parse_finviz_time(label: str, now_et: datetime, row_index: int) -> datetime:
     return (now_et - timedelta(seconds=row_index)).astimezone(timezone.utc)
 
 
-def fetch_finviz_items(client: httpx.Client, limit_per_section: int | None = None) -> list[NewsItem]:
-    resp = client.get(FINVIZ_NEWS_URL, timeout=20.0)
-    resp.raise_for_status()
-
-    soup = BeautifulSoup(resp.text, "lxml")
+def _parse_finviz_tables(
+    html_text: str,
+    section_names: list[str],
+    now_et: datetime,
+    seen_urls: set[str],
+    limit_per_section: int | None = None,
+) -> list[NewsItem]:
+    soup = BeautifulSoup(html_text, "lxml")
     news_div = soup.find("div", id="news")
     if not news_div:
-        raise RuntimeError("Could not locate #news container on Finviz page.")
+        return []
 
     tables = news_div.select("table.styled-table-new")
-    section_names = ["News", "Blogs"]
-    now_et = datetime.now(ET_TZ)
-
     items: list[NewsItem] = []
-    seen_urls: set[str] = set()
 
-    for idx, tbl in enumerate(tables[:2]):
-        section = section_names[idx] if idx < len(section_names) else f"Section-{idx}"
+    for idx, tbl in enumerate(tables[: len(section_names)]):
+        section = section_names[idx]
         rows = tbl.select("tr.news_table-row")
         added_in_section = 0
 
@@ -449,7 +492,6 @@ def fetch_finviz_items(client: httpx.Client, limit_per_section: int | None = Non
             title = link.get_text(" ", strip=True)
             if not href or not title:
                 continue
-            # Skip internal Finviz promo links if any ever appear
             if href.startswith("/") or "finviz.com/elite" in href.lower():
                 continue
 
@@ -485,6 +527,90 @@ def fetch_finviz_items(client: httpx.Client, limit_per_section: int | None = Non
             added_in_section += 1
             if limit_per_section and added_in_section >= limit_per_section:
                 break
+
+    return items
+
+
+def fetch_finviz_items(client: httpx.Client, limit_per_section: int | None = None) -> list[NewsItem]:
+    now_et = datetime.now(ET_TZ)
+    seen_urls: set[str] = set()
+
+    resp = client.get(FINVIZ_NEWS_URL, timeout=20.0)
+    resp.raise_for_status()
+    items = _parse_finviz_tables(resp.text, ["News", "Blogs"], now_et, seen_urls, limit_per_section)
+
+    # Also scrape Finviz Stocks News (v=3), rich in free Yahoo Finance & stock news
+    try:
+        resp_v3 = client.get(FINVIZ_STOCKS_NEWS_URL, timeout=20.0)
+        if resp_v3.status_code == 200:
+            v3_items = _parse_finviz_tables(resp_v3.text, ["News"], now_et, seen_urls, limit_per_section)
+            items.extend(v3_items)
+    except Exception as exc:
+        print(f"Warning: could not fetch Finviz v=3 stocks news: {exc}")
+
+    return items
+
+
+def fetch_yahoo_finance_items(
+    client: httpx.Client,
+    seen_urls: set[str],
+    limit: int | None = None,
+) -> list[NewsItem]:
+    """Fetch free financial news articles directly from https://finance.yahoo.com/news/."""
+    now_et = datetime.now(ET_TZ)
+    items: list[NewsItem] = []
+    try:
+        resp = client.get(YAHOO_FINANCE_NEWS_URL, timeout=20.0)
+        resp.raise_for_status()
+    except Exception as exc:
+        print(f"Warning: could not fetch Yahoo Finance news page: {exc}")
+        return items
+
+    soup = BeautifulSoup(resp.text, "lxml")
+    for idx, box in enumerate(soup.select('section[data-testid="storyitem"], li.stream-item')):
+        h = box.select_one("h3, h2")
+        a = h.find_parent("a") if h else None
+        if not a:
+            a = box.select_one("a[href]")
+        if not a or not a.get("href"):
+            continue
+
+        href = urljoin("https://finance.yahoo.com", a["href"]).split("?")[0]
+        parsed = urlparse(href)
+        if parsed.netloc != "finance.yahoo.com" or "/video/" in parsed.path:
+            continue
+        if not any(seg in parsed.path for seg in ("/news/", "/article/", "/articles/")):
+            continue
+
+        title = (h.get_text(" ", strip=True) if h else a.get_text(" ", strip=True)).strip()
+        if len(title) < 15:
+            continue
+
+        canonical = normalize_url(href)
+        if canonical in seen_urls:
+            continue
+        seen_urls.add(canonical)
+
+        pub_el = box.select_one(".publishing")
+        pub_txt = pub_el.get_text(" ", strip=True) if pub_el else ""
+        # e.g. "Fortune • 13h ago" or "Yahoo Finance • 12h ago"
+        time_label = pub_txt.split("•")[-1].strip() if "•" in pub_txt else pub_txt
+        pub_dt = parse_finviz_time(time_label, now_et, idx)
+
+        items.append(
+            NewsItem(
+                section="News",
+                source="Yahoo Finance",
+                time_label=time_label,
+                title=title,
+                url=href,
+                canonical_url=canonical,
+                pub_date_iso=pub_dt.isoformat(),
+                order_index=idx,
+            )
+        )
+        if limit and len(items) >= limit:
+            break
 
     return items
 
@@ -753,7 +879,7 @@ def load_cache(cache_path: Path) -> dict[str, dict[str, Any]]:
     return {}
 
 
-def save_cache(cache_path: Path, cache: dict[str, dict[str, Any]], max_entries: int = 600) -> None:
+def save_cache(cache_path: Path, cache: dict[str, dict[str, Any]], max_entries: int = 1000) -> None:
     cache_path.parent.mkdir(parents=True, exist_ok=True)
     # Keep only the most recent max_entries items
     sorted_items = sorted(
@@ -1055,14 +1181,15 @@ def generate_opml(site_url: str) -> str:
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <opml version="2.0">
   <head>
-    <title>Finviz News Full-Text RSS Feeds</title>
+    <title>Finviz &amp; Yahoo Finance 한글 원문 RSS 피드</title>
     <dateCreated>{now_rfc}</dateCreated>
   </head>
   <body>
-    <outline text="Finviz" title="Finviz">
-      <outline type="rss" text="Finviz News &amp; Blogs (Full Text)" title="Finviz News &amp; Blogs (Full Text)" xmlUrl="{html.escape(base + '/feed.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
-      <outline type="rss" text="Finviz News (Full Text)" title="Finviz News (Full Text)" xmlUrl="{html.escape(base + '/news.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
-      <outline type="rss" text="Finviz Blogs (Full Text)" title="Finviz Blogs (Full Text)" xmlUrl="{html.escape(base + '/blogs.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+    <outline text="Finviz &amp; Yahoo Finance" title="Finviz &amp; Yahoo Finance">
+      <outline type="rss" text="Finviz 뉴스 &amp; 블로그 (한글 원문)" title="Finviz 뉴스 &amp; 블로그 (한글 원문)" xmlUrl="{html.escape(base + '/feed.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Finviz 뉴스 (한글 원문)" title="Finviz 뉴스 (한글 원문)" xmlUrl="{html.escape(base + '/news.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Yahoo Finance 뉴스 (한글 원문)" title="Yahoo Finance 뉴스 (한글 원문)" xmlUrl="{html.escape(base + '/yahoo.rss', quote=True)}" htmlUrl="{html.escape(YAHOO_FINANCE_NEWS_URL, quote=True)}" />
+      <outline type="rss" text="Finviz 블로그 (한글 원문)" title="Finviz 블로그 (한글 원문)" xmlUrl="{html.escape(base + '/blogs.rss', quote=True)}" htmlUrl="{html.escape(FINVIZ_NEWS_URL, quote=True)}" />
     </outline>
   </body>
 </opml>
@@ -1073,6 +1200,7 @@ def generate_index_html(
     site_url: str,
     all_entries: list[tuple[NewsItem, ExtractedArticle, datetime]],
     news_count: int,
+    yahoo_count: int,
     blogs_count: int,
 ) -> str:
     now_utc = datetime.now(timezone.utc)
@@ -1109,24 +1237,25 @@ def generate_index_html(
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <title>Finviz News 한글 원문 RSS</title>
+  <title>Finviz &amp; Yahoo Finance 한글 원문 RSS</title>
   <link rel="alternate" type="application/rss+xml" title="Finviz 뉴스 &amp; 블로그 (한글 원문)" href="{html.escape(abs_url('feed.rss'), quote=True)}" />
   <link rel="alternate" type="application/atom+xml" title="Finviz 뉴스 &amp; 블로그 (Atom)" href="{html.escape(abs_url('atom.xml'), quote=True)}" />
   <link rel="alternate" type="application/rss+xml" title="Finviz 뉴스 (한글 원문)" href="{html.escape(abs_url('news.rss'), quote=True)}" />
+  <link rel="alternate" type="application/rss+xml" title="Yahoo Finance 뉴스 (한글 원문)" href="{html.escape(abs_url('yahoo.rss'), quote=True)}" />
   <link rel="alternate" type="application/rss+xml" title="Finviz 블로그 (한글 원문)" href="{html.escape(abs_url('blogs.rss'), quote=True)}" />
   <style>
     :root {{ color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f8fafc; --muted:#94a3b8; --accent:#38bdf8; --ok:#22c55e; --warn:#f59e0b; --border:#334155; }}
     @media (prefers-color-scheme: light) {{ :root {{ --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#475569; --accent:#0284c7; --ok:#16a34a; --warn:#d97706; --border:#e2e8f0; }} }}
     body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--fg); margin:0; padding:2rem 1rem; line-height:1.5; }}
-    .wrap {{ max-width:960px; margin:0 auto; }}
+    .wrap {{ max-width:980px; margin:0 auto; }}
     h1 {{ margin:0 0 .4rem; font-size:1.75rem; }}
     .sub {{ color:var(--muted); margin:0 0 1.5rem; font-size:.95rem; }}
-    .feeds {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(260px,1fr)); gap:1rem; margin-bottom:1.25rem; }}
+    .feeds {{ display:grid; grid-template-columns:repeat(auto-fit, minmax(220px,1fr)); gap:1rem; margin-bottom:1.25rem; }}
     .card {{ background:var(--card); border:1px solid var(--border); border-radius:12px; padding:1rem 1.2rem; }}
-    .card h2 {{ margin:0 0 .35rem; font-size:1.05rem; }}
-    .card p {{ margin:0 0 .75rem; color:var(--muted); font-size:.88rem; }}
+    .card h2 {{ margin:0 0 .35rem; font-size:1.02rem; }}
+    .card p {{ margin:0 0 .75rem; color:var(--muted); font-size:.86rem; }}
     .url-row {{ display:flex; gap:.5rem; align-items:center; }}
-    .url-row input {{ flex:1; min-width:0; padding:.45rem .6rem; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--fg); font-size:.82rem; }}
+    .url-row input {{ flex:1; min-width:0; padding:.45rem .6rem; border-radius:8px; border:1px solid var(--border); background:var(--bg); color:var(--fg); font-size:.8rem; }}
     button, .btn {{ padding:.45rem .75rem; border-radius:8px; border:none; background:var(--accent); color:#fff; font-weight:600; cursor:pointer; font-size:.82rem; text-decoration:none; display:inline-block; }}
     button:hover, .btn:hover {{ opacity:.9; text-decoration:none; }}
     .extra {{ display:flex; flex-wrap:wrap; gap:.75rem; align-items:center; margin-bottom:1.5rem; font-size:.88rem; color:var(--muted); }}
@@ -1144,14 +1273,15 @@ def generate_index_html(
 </head>
 <body>
   <div class="wrap">
-    <h1>Finviz News 한글 원문 RSS 구독</h1>
+    <h1>Finviz &amp; Yahoo Finance 한글 원문 RSS</h1>
     <p class="sub">
-      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a>에서 유료·접근제한 뉴스를 제외하고 무료 기사 원문을 한글로 자동 번역해 RSS 2.0 / Atom 1.0으로 제공합니다.
+      <a href="{FINVIZ_NEWS_URL}" target="_blank" rel="noopener">finviz.com/news</a>(시장·종목 뉴스)와
+      <a href="{YAHOO_FINANCE_NEWS_URL}" target="_blank" rel="noopener">Yahoo Finance</a>에서 유료 기사를 제외하고 무료 원문을 한글로 자동 번역해 제공합니다.
     </p>
 
     <div class="feeds">
       <div class="card">
-        <h2>전체 피드 (News + Blogs)</h2>
+        <h2>전체 피드 (통합)</h2>
         <p>최신 한글 원문 기사 {total_count}개 통합 구독</p>
         <div class="url-row">
           <input id="u-all" readonly value="{html.escape(abs_url('feed.rss'))}" />
@@ -1160,10 +1290,18 @@ def generate_index_html(
       </div>
       <div class="card">
         <h2>News 전용</h2>
-        <p>Finviz News 한글 원문 기사 {news_count}개</p>
+        <p>Finviz 시장·종목 + Yahoo 뉴스 {news_count}개</p>
         <div class="url-row">
           <input id="u-news" readonly value="{html.escape(abs_url('news.rss'))}" />
           <button onclick="copyUrl('u-news', this)">복사</button>
+        </div>
+      </div>
+      <div class="card">
+        <h2>Yahoo Finance 전용</h2>
+        <p>Yahoo Finance 무료 원문 기사 {yahoo_count}개</p>
+        <div class="url-row">
+          <input id="u-yahoo" readonly value="{html.escape(abs_url('yahoo.rss'))}" />
+          <button onclick="copyUrl('u-yahoo', this)">복사</button>
         </div>
       </div>
       <div class="card">
@@ -1180,10 +1318,12 @@ def generate_index_html(
       <span>대체 형식:</span>
       <a href="rss.xml">rss.xml</a>
       <a href="news.xml">news.xml</a>
+      <a href="yahoo.xml">yahoo.xml</a>
       <a href="blogs.xml">blogs.xml</a>
-      <a href="atom.xml">atom.xml (Atom 1.0)</a>
+      <a href="atom.xml">atom.xml</a>
       <a class="btn" href="finviz.opml" download="finviz.opml">OPML 다운로드</a>
       <a class="btn" href="ted.html" style="background:#e11d48;">TED 한글 대본 RSS →</a>
+      <a class="btn" href="epub.html" style="background:#6366f1;">TED EPUB (1,819편)</a>
     </div>
 
     <div class="stats">
@@ -1205,6 +1345,7 @@ def generate_index_html(
     if (window.location.protocol.startsWith('http')) {{
       document.getElementById('u-all').value = base + 'feed.rss';
       document.getElementById('u-news').value = base + 'news.rss';
+      document.getElementById('u-yahoo').value = base + 'yahoo.rss';
       document.getElementById('u-blogs').value = base + 'blogs.rss';
     }}
     function copyUrl(id, btn) {{
@@ -1222,13 +1363,13 @@ def generate_index_html(
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Generate Korean full-text RSS feeds from Finviz News.")
+    parser = argparse.ArgumentParser(description="Generate Korean full-text RSS feeds from Finviz News & Yahoo Finance.")
     parser.add_argument("--out-dir", default="dist", help="Output directory for RSS XML & HTML files")
     parser.add_argument("--cache-file", default="cache/articles.json", help="Path to article cache JSON")
     parser.add_argument("--site-url", default=os.environ.get("SITE_URL", ""), help="Public base URL of GitHub Pages")
     parser.add_argument("--limit", type=int, default=None, help="Optional max items per section to fetch")
     parser.add_argument("--max-all", type=int, default=60, help="Max items in combined rss.xml / atom.xml")
-    parser.add_argument("--max-section", type=int, default=50, help="Max items in news.xml / blogs.xml")
+    parser.add_argument("--max-section", type=int, default=50, help="Max items in news.rss / yahoo.rss / blogs.rss")
     parser.add_argument("--workers", type=int, default=8, help="Concurrent article fetch workers")
     parser.add_argument("--translate-workers", type=int, default=3, help="Concurrent Google Translate workers")
     parser.add_argument("--no-translate", action="store_true", help="Skip Korean translation")
@@ -1239,15 +1380,18 @@ def main() -> int:
     cache_path = Path(args.cache_file)
     cache = load_cache(cache_path)
 
-    print(f"Fetching {FINVIZ_NEWS_URL} ...")
+    print(f"Fetching {FINVIZ_NEWS_URL}, {FINVIZ_STOCKS_NEWS_URL}, and {YAHOO_FINANCE_NEWS_URL} ...")
     with httpx.Client(headers=BROWSER_HEADERS, follow_redirects=True, timeout=20.0) as client:
-        raw_items = fetch_finviz_items(client, limit_per_section=args.limit)
+        finviz_items = fetch_finviz_items(client, limit_per_section=args.limit)
+        seen_urls = {it.canonical_url for it in finviz_items}
+        yahoo_direct_items = fetch_yahoo_finance_items(client, seen_urls, limit=args.limit)
 
+    raw_items = finviz_items + yahoo_direct_items
     items = [item for item in raw_items if not is_paywalled_url(item.url)]
     skipped_paywall_domains = len(raw_items) - len(items)
     print(
-        f"Discovered {len(raw_items)} items from Finviz News "
-        f"(excluded {skipped_paywall_domains} paywalled-domain items, keeping {len(items)})."
+        f"Discovered {len(raw_items)} items (Finviz={len(finviz_items)}, YahooDirect={len(yahoo_direct_items)}; "
+        f"excluded {skipped_paywall_domains} paywalled-domain items, keeping {len(items)})."
     )
 
     now_ts = time.time()
@@ -1301,12 +1445,17 @@ def main() -> int:
     entries.sort(key=lambda tup: tup[2], reverse=True)
     all_entries = entries[: args.max_all]
     news_entries = [e for e in entries if e[0].section == "News"][: args.max_section]
+    yahoo_entries = [
+        e
+        for e in entries
+        if "yahoo.com" in urlparse(e[1].final_url or e[0].url).netloc.lower()
+    ][: args.max_section]
     blogs_entries = [e for e in entries if e[0].section == "Blogs"][: args.max_section]
 
     # Translate only active feed entries that are not yet translated in cache
     if not args.no_translate:
         active_map: dict[str, tuple[NewsItem, ExtractedArticle]] = {}
-        for item, art, _ in all_entries + news_entries + blogs_entries:
+        for item, art, _ in all_entries + news_entries + yahoo_entries + blogs_entries:
             if item.canonical_url not in active_map:
                 active_map[item.canonical_url] = (item, art)
 
@@ -1343,7 +1492,7 @@ def main() -> int:
     articles_dir = out_dir / "articles"
     articles_dir.mkdir(parents=True, exist_ok=True)
     written_pages: set[str] = set()
-    for item, art, pub_dt in all_entries + news_entries + blogs_entries:
+    for item, art, pub_dt in all_entries + news_entries + yahoo_entries + blogs_entries:
         rel_path = article_page_relpath(item.canonical_url)
         if rel_path in written_pages:
             continue
@@ -1354,38 +1503,50 @@ def main() -> int:
     rss_feeds = [
         (
             "rss.xml",
-            "Finviz 뉴스 & 블로그 (한글 원문)",
-            "Finviz News 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
+            "Finviz & Yahoo Finance 뉴스·블로그 (한글 원문)",
+            "Finviz 시장·종목 뉴스, Yahoo Finance, 블로그 무료 기사 한글 번역 RSS 피드",
             all_entries,
         ),
         (
             "feed.rss",
-            "Finviz 뉴스 & 블로그 (한글 원문)",
-            "Finviz News 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
+            "Finviz & Yahoo Finance 뉴스·블로그 (한글 원문)",
+            "Finviz 시장·종목 뉴스, Yahoo Finance, 블로그 무료 기사 한글 번역 RSS 피드",
             all_entries,
         ),
         (
             "news.xml",
-            "Finviz 뉴스 (한글 원문)",
-            "Finviz News 섹션 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
+            "Finviz & Yahoo Finance 뉴스 (한글 원문)",
+            "Finviz 시장·종목 뉴스 + Yahoo Finance 무료 기사 한글 번역 RSS 피드",
             news_entries,
         ),
         (
             "news.rss",
-            "Finviz 뉴스 (한글 원문)",
-            "Finviz News 섹션 무료 기사 원문 한글 번역 RSS 피드 (유료 기사 제외)",
+            "Finviz & Yahoo Finance 뉴스 (한글 원문)",
+            "Finviz 시장·종목 뉴스 + Yahoo Finance 무료 기사 한글 번역 RSS 피드",
             news_entries,
+        ),
+        (
+            "yahoo.xml",
+            "Yahoo Finance 뉴스 (한글 원문)",
+            "Yahoo Finance 무료 원문 한글 번역 RSS 피드",
+            yahoo_entries,
+        ),
+        (
+            "yahoo.rss",
+            "Yahoo Finance 뉴스 (한글 원문)",
+            "Yahoo Finance 무료 원문 한글 번역 RSS 피드",
+            yahoo_entries,
         ),
         (
             "blogs.xml",
             "Finviz 블로그 (한글 원문)",
-            "Finviz Blogs 섹션 무료 글 원문 한글 번역 RSS 피드 (유료 기사 제외)",
+            "Finviz Blogs 섹션 무료 글 원문 한글 번역 RSS 피드",
             blogs_entries,
         ),
         (
             "blogs.rss",
             "Finviz 블로그 (한글 원문)",
-            "Finviz Blogs 섹션 무료 글 원문 한글 번역 RSS 피드 (유료 기사 제외)",
+            "Finviz Blogs 섹션 무료 글 원문 한글 번역 RSS 피드",
             blogs_entries,
         ),
     ]
@@ -1397,8 +1558,8 @@ def main() -> int:
 
     atom_self = f"{base_url}/atom.xml" if base_url else ""
     atom_xml = generate_atom_xml(
-        "Finviz 뉴스 & 블로그 (한글 원문)",
-        "Finviz News 무료 기사 원문 한글 번역 Atom 피드 (유료 기사 제외)",
+        "Finviz & Yahoo Finance 뉴스·블로그 (한글 원문)",
+        "Finviz 시장·종목 뉴스, Yahoo Finance, 블로그 무료 기사 한글 번역 Atom 피드",
         atom_self,
         base_url,
         all_entries,
@@ -1407,15 +1568,21 @@ def main() -> int:
 
     (out_dir / "finviz.opml").write_text(generate_opml(base_url), encoding="utf-8")
 
-    index_html = generate_index_html(base_url, all_entries, len(news_entries), len(blogs_entries))
+    index_html = generate_index_html(
+        base_url,
+        all_entries,
+        len(news_entries),
+        len(yahoo_entries),
+        len(blogs_entries),
+    )
     (out_dir / "index.html").write_text(index_html, encoding="utf-8")
 
     ko_ok = sum(1 for _, art, _ in all_entries if art.translated_ko)
     print(
         f"Done! Excluded {skipped_paywall_domains} paywalled-domain + {skipped_unreadable} restricted/non-article items. "
         f"Korean translated: {ko_ok}/{len(all_entries)}. "
-        f"Generated {len(written_pages)} Korean article pages, feed.rss/rss.xml/atom.xml ({len(all_entries)}), "
-        f"news.rss/news.xml ({len(news_entries)}), blogs.rss/blogs.xml ({len(blogs_entries)}), finviz.opml."
+        f"Generated {len(written_pages)} Korean article pages, feed.rss ({len(all_entries)}), "
+        f"news.rss ({len(news_entries)}), yahoo.rss ({len(yahoo_entries)}), blogs.rss ({len(blogs_entries)}), finviz.opml."
     )
     return 0
 
