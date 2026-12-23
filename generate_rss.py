@@ -200,6 +200,7 @@ class ExtractedArticle:
     content_html_ko: str = ""
     summary_ko: str = ""
     translated_ko: bool = False
+    extract_ver: int = 1
 
 
 ARTICLE_FIELDS = {f.name for f in fields(ExtractedArticle)}
@@ -757,6 +758,49 @@ def text_to_html_paragraphs(text: str) -> str:
     return "\n".join(f"<p>{html.escape(p)}</p>" for p in paragraphs)
 
 
+def extract_yahoo_finance_body(soup: BeautifulSoup, base_url: str) -> str:
+    """Extract the complete Yahoo Finance article body including content inside read-more-wrapper."""
+    container = soup.select_one('div[data-testid="article-body"]') or soup.select_one("div.body")
+    if not container:
+        return ""
+
+    # Clone into an isolated BeautifulSoup fragment so we don't mutate the caller's soup
+    frag = BeautifulSoup(str(container), "lxml")
+    root = frag.select_one('div[data-testid="article-body"]') or frag.select_one("div.body")
+    if not root:
+        return ""
+
+    for bad in root.select(
+        'div.readmore, button, script, style, noscript, iframe, aside, '
+        '[data-testid="inarticle-ad"], [data-testid^="ad-"], [data-testid$="-ad"], [data-testid="view-comments-button"]'
+    ):
+        bad.decompose()
+
+    # Unwrap Yahoo's split wrappers so pre- and post-"Story Continues" blocks merge seamlessly
+    for wrapper in root.select(
+        'div.bodyItems-wrapper, div.read-more-wrapper, div[data-testid="read-more"], div.atoms-wrapper'
+    ):
+        wrapper.unwrap()
+
+    kept_parts: list[str] = []
+    allowed_tags = {"p", "h2", "h3", "h4", "ul", "ol", "blockquote", "figure", "table"}
+    for child in root.find_all(recursive=False):
+        if child.name not in allowed_tags:
+            continue
+        txt = child.get_text(" ", strip=True)
+        low = txt.lower()
+        # Stop at trailing related-links section
+        if child.name == "p" and low in ("related:", "related stories", "recommended stories", "read more:"):
+            break
+        if child.name in ("p", "h2", "h3", "h4", "blockquote") and not txt and not child.find("img"):
+            continue
+        kept_parts.append(str(child))
+
+    if not kept_parts:
+        return ""
+    return sanitize_html_fragment("\n".join(kept_parts), base_url=base_url)
+
+
 def fetch_and_extract_article(url: str) -> ExtractedArticle:
     now_ts = time.time()
     try:
@@ -813,20 +857,26 @@ def fetch_and_extract_article(url: str) -> ExtractedArticle:
 
     extracted_html = ""
     author = meta_author
+    is_yahoo = "yahoo.com" in urlparse(final_url).netloc.lower()
+
+    if is_yahoo:
+        extracted_html = extract_yahoo_finance_body(soup, final_url)
+
     try:
-        traf_html = trafilatura.extract(
-            page_html,
-            url=final_url,
-            output_format="html",
-            include_comments=False,
-            include_tables=True,
-            include_images=True,
-            include_links=True,
-            include_formatting=True,
-            favor_recall=True,
-        )
-        if traf_html:
-            extracted_html = unwrap_trafilatura_html(traf_html, base_url=final_url)
+        if not extracted_html:
+            traf_html = trafilatura.extract(
+                page_html,
+                url=final_url,
+                output_format="html",
+                include_comments=False,
+                include_tables=True,
+                include_images=True,
+                include_links=True,
+                include_formatting=True,
+                favor_recall=True,
+            )
+            if traf_html:
+                extracted_html = unwrap_trafilatura_html(traf_html, base_url=final_url)
         meta = trafilatura.extract_metadata(page_html, default_url=final_url)
         if meta:
             if not author and meta.author:
@@ -840,7 +890,7 @@ def fetch_and_extract_article(url: str) -> ExtractedArticle:
 
     plain_len = len(BeautifulSoup(extracted_html, "lxml").get_text(" ", strip=True)) if extracted_html else 0
 
-    # Fallback to JSON-LD articleBody if trafilatura missed the body
+    # Fallback to JSON-LD articleBody if extractor missed the body
     if plain_len < 160 and len(ld_body) > plain_len:
         extracted_html = text_to_html_paragraphs(ld_body)
         plain_len = len(ld_body)
@@ -864,6 +914,7 @@ def fetch_and_extract_article(url: str) -> ExtractedArticle:
         published_iso=published_iso,
         fetched_at=now_ts,
         error="" if full_text else "partial_or_restricted",
+        extract_ver=2 if is_yahoo else 1,
     )
 
 
@@ -1403,8 +1454,10 @@ def main() -> int:
         if cached:
             age_sec = now_ts - float(cached.get("fetched_at", 0))
             is_full = bool(cached.get("full_text", False))
+            is_yahoo_item = "yahoo.com" in urlparse(item.url).netloc.lower()
+            ver_ok = (not is_yahoo_item) or int(cached.get("extract_ver", 1)) >= 2
             # Reuse successful extractions for 7 days; retry failed ones after 6 hours
-            if (is_full and age_sec < 7 * 86400) or (not is_full and age_sec < 6 * 3600):
+            if ver_ok and ((is_full and age_sec < 7 * 86400) or (not is_full and age_sec < 6 * 3600)):
                 articles_by_key[item.canonical_url] = article_from_cache_dict(cached)
                 continue
         to_fetch.append(item)
