@@ -46,7 +46,7 @@ jobs:
         id: pages
         uses: actions/configure-pages@v5
 
-      - name: Generate Finviz Korean full-text RSS feeds
+      - name: Generate Yahoo Finance EN & KO full-text RSS feeds
         run: |
           python generate_rss.py \
             --out-dir dist \
